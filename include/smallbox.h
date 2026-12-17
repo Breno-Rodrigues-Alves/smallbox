@@ -29,6 +29,7 @@ int sb_close_input(FILE *fp);
 void sb_human(unsigned long long v, char *out, size_t n);
 int sb_parse_ll(const char *s, long long *out);
 int sb_is_dir(const char *path);
+int parse_octal_mode(const char *s, mode_t *out);
 
 int cmd_list(int argc, char **argv);
 int cmd_copy(int argc, char **argv);

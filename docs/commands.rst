@@ -27,7 +27,8 @@ File and directory commands
     and ``-v``.
 
 ``makedir`` (``mkdir``)
-    Create directories. Supports ``-p`` (create parents) and ``-v``.
+    Create directories. Supports ``-p``/``--parents`` (create parents),
+    ``-m``/``--mode`` (set mode), and ``-v``.
 
 ``link`` (``ln``)
     Create hard links, or symbolic links with ``-s``. ``-f`` unlinks an
@@ -73,7 +74,9 @@ handle empty inputs, binary data, and lines longer than the internal
 ``find`` (``grep``)
     Search lines with POSIX basic/extended regular expressions.
     Supports ``-i``, ``-v``, ``-c``, ``-l``, ``-n``, ``-H``, ``-h``,
-    ``-E``, ``-F``, ``-w``, ``-x``, ``-o``, ``--color``.
+    ``-E``, ``-F``, ``-w``, ``-x``, ``-o``, ``--color``, ``-r``/``--recursive``,
+    ``--maxdepth N`` (limit recursion depth), and ``--perm MODE`` (match
+    file permission mode).
 
 ``cut``
     Cut fields (``-f`` with ``-d`` delimiter), byte ranges (``-b``), or

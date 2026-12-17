@@ -789,6 +789,9 @@ struct grep_ctx {
     int show_name;
     int no_filename_flag;
     int recursive;
+    int maxdepth;
+    mode_t perm_mode;
+    int have_perm;
     int found;
     int had_error;
     const char *prog;
@@ -888,12 +891,12 @@ static int grep_stream(FILE *fp, const char *name, void *vctx)
     return 0;
 }
 
-static int grep_path_recursive(const char *path, struct grep_ctx *ctx);
+static int grep_path_recursive(const char *path, struct grep_ctx *ctx, int depth);
 
-static int grep_path_recursive(const char *path, struct grep_ctx *ctx)
+static int grep_path_recursive(const char *path, struct grep_ctx *ctx, int depth)
 {
     struct stat st;
-    if (stat(path, &st) != 0) {
+    if (lstat(path, &st) != 0) {
         fprintf(stderr, "%s: %s: %s\n", ctx->prog, path, strerror(errno));
         ctx->had_error = 1;
         return 1;
@@ -911,8 +914,10 @@ static int grep_path_recursive(const char *path, struct grep_ctx *ctx)
             char *child;
             if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
                 continue;
+            if (ctx->maxdepth >= 0 && depth + 1 > ctx->maxdepth)
+                continue;
             child = sb_join(path, de->d_name);
-            if (!child || grep_path_recursive(child, ctx) != 0)
+            if (!child || grep_path_recursive(child, ctx, depth + 1) != 0)
                 rc = 1;
             free(child);
             if (ctx->quiet && ctx->found)
@@ -922,6 +927,8 @@ static int grep_path_recursive(const char *path, struct grep_ctx *ctx)
         return rc;
     }
     if (S_ISREG(st.st_mode)) {
+        if (ctx->have_perm && (st.st_mode & 07777) != ctx->perm_mode)
+            return 0;
         FILE *fp = fopen(path, "rb");
         int r;
         if (!fp) {
@@ -944,6 +951,7 @@ int cmd_find(int argc, char **argv)
     const char *prog = argc > 0 ? argv[0] : "grep";
     memset(&c, 0, sizeof(c));
     c.prog = prog;
+    c.maxdepth = -1;
     for (i = 1; i < argc; i++) {
         const char *a = argv[i];
         int j;
@@ -954,7 +962,7 @@ int cmd_find(int argc, char **argv)
             break;
         }
         if (strcmp(a, "--help") == 0) {
-            printf("Usage: %s [options] pattern [file...]\n", prog);
+            printf("Usage: %s [options] pattern [file...]\nOptions: -i -v -c -l -n -H -h -E -F -r -R --maxdepth N --perm MODE\n", prog);
             return 0;
         }
         if (a[1] == '-') {
@@ -976,7 +984,42 @@ int cmd_find(int argc, char **argv)
                 c.fixed = 1;
             else if (strncmp(a, "--recursive", 11) == 0)
                 c.recursive = 1;
-            else if (strncmp(a, "--no-filename", 13) == 0)
+            else if (strncmp(a, "--maxdepth", 10) == 0) {
+                long long v;
+                if (strchr(a, '=')) {
+                    if (sb_parse_ll(strchr(a, '=') + 1, &v) != 0 || v < 0) {
+                        fprintf(stderr, "%s: invalid maxdepth '%s'\n", prog, a);
+                        return 2;
+                    }
+                } else if (i + 1 < argc) {
+                    if (sb_parse_ll(argv[i + 1], &v) != 0 || v < 0) {
+                        fprintf(stderr, "%s: invalid maxdepth '%s'\n", prog, argv[i + 1]);
+                        return 2;
+                    }
+                    i++;
+                } else {
+                    fprintf(stderr, "%s: option requires an argument -- 'maxdepth'\n", prog);
+                    return 2;
+                }
+                c.maxdepth = (int)v;
+                first = i + 1;
+                continue;
+            } else if (strncmp(a, "--perm", 5) == 0) {
+                mode_t pm;
+                const char *ms = NULL;
+                if (strchr(a, '='))
+                    ms = strchr(a, '=') + 1;
+                else if (i + 1 < argc)
+                    ms = argv[++i];
+                if (!ms || parse_octal_mode(ms, &pm) != 0) {
+                    fprintf(stderr, "%s: invalid perm mode '%s'\n", prog, ms ? ms : "");
+                    return 2;
+                }
+                c.perm_mode = pm;
+                c.have_perm = 1;
+                first = i + 1;
+                continue;
+            } else if (strncmp(a, "--no-filename", 13) == 0)
                 c.no_filename_flag = 1;
             else if (strncmp(a, "--with-filename", 15) == 0)
                 c.show_name = 1;
@@ -1077,7 +1120,7 @@ int cmd_find(int argc, char **argv)
         if (c.recursive && inputs > 0) {
             int k;
             for (k = first; k < argc; k++) {
-                if (grep_path_recursive(argv[k], &c) != 0 && !c.had_error)
+                if (grep_path_recursive(argv[k], &c, 0) != 0 && !c.had_error)
                     rc = 1;
                 if (c.quiet && c.found)
                     break;
@@ -1098,7 +1141,7 @@ int cmd_find(int argc, char **argv)
                 }
                 if (stat(argv[k], &st) == 0 && S_ISDIR(st.st_mode)) {
                     if (c.recursive) {
-                        grep_path_recursive(argv[k], &c);
+                        grep_path_recursive(argv[k], &c, 0);
                     } else {
                         fprintf(stderr, "%s: %s: Is a directory\n", prog, argv[k]);
                         c.had_error = 1;

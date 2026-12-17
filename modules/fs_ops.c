@@ -246,7 +246,7 @@ static int copy_path(const char *src, const char *dst, const struct copy_opts *o
     return rc;
 }
 
-static int parse_octal_mode(const char *s, mode_t *out)
+int parse_octal_mode(const char *s, mode_t *out)
 {
     const char *p;
     long v;
@@ -944,8 +944,39 @@ int cmd_makedir(int argc, char **argv)
             break;
         }
         if (strcmp(a, "--help") == 0) {
-            printf("Usage: %s [-p] [-v] [-m mode] directory...\n", prog);
+            printf("Usage: %s [-p] [-v] [-m mode] [--parents] [--mode=mode] directory...\n", prog);
             return 0;
+        }
+        if (a[1] == '-') {
+            if (strcmp(a, "--parents") == 0) {
+                parents = 1;
+                first = i + 1;
+                continue;
+            } else if (strncmp(a, "--mode=", 7) == 0) {
+                if (parse_octal_mode(a + 7, &mode) != 0) {
+                    fprintf(stderr, "%s: invalid mode '%s'\n", prog, a + 7);
+                    return 1;
+                }
+                have_mode = 1;
+                first = i + 1;
+                continue;
+            } else if (strcmp(a, "--mode") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "%s: option requires an argument -- 'mode'\n", prog);
+                    return 1;
+                }
+                if (parse_octal_mode(argv[i + 1], &mode) != 0) {
+                    fprintf(stderr, "%s: invalid mode '%s'\n", prog, argv[i + 1]);
+                    return 1;
+                }
+                have_mode = 1;
+                i++;
+                first = i + 1;
+                continue;
+            } else {
+                fprintf(stderr, "%s: unrecognized option '%s'\n", prog, a);
+                return 1;
+            }
         }
         for (j = 1; a[j]; j++) {
             if (a[j] == 'p')
@@ -972,7 +1003,7 @@ int cmd_makedir(int argc, char **argv)
         first = i + 1;
     }
     if (first >= argc) {
-        fprintf(stderr, "Usage: %s [-p] directory...\n", prog);
+        fprintf(stderr, "Usage: %s [-p] [--parents] directory...\n", prog);
         return 1;
     }
     for (i = first; i < argc; i++) {

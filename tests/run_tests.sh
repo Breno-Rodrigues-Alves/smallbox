@@ -467,6 +467,49 @@ a
 b" "$(cat uniq.out)"
 "$SB" unique empty.txt > uniqempty.out; assert_status "unique empty" 0 $?
 "$SB" unique missing.txt >/dev/null 2>&1; st=$?; assert_nonzero "unique missing fails" "$st"
+
+# ---------------------------------------------------------------- mkdir --parents / --mode
+mkdir -p mkdirtest
+cd mkdirtest
+"$SB" mkdir --parents a/b/c; assert_status "mkdir --parents" 0 $?
+[ -d a/b/c ]; assert_status "mkdir --parents created nested" 0 $?
+"$SB" mkdir --mode=750 d; assert_status "mkdir --mode" 0 $?
+assert_eq "mkdir --mode mode" "750" "$("$HOST_STAT" -c %a d)"
+"$SB" mkdir --parents --mode=700 e/f/g; assert_status "mkdir --parents --mode" 0 $?
+[ -d e/f/g ]; assert_status "mkdir --parents --mode created nested" 0 $?
+assert_eq "mkdir --parents --mode mode" "700" "$("$HOST_STAT" -c %a e/f/g)"
+"$SB" makedir -p -m 755 h/i/j; assert_status "makedir -p -m short" 0 $?
+assert_eq "makedir -p -m mode" "755" "$("$HOST_STAT" -c %a h/i/j)"
+"$SB" mkdir --mode=invalid x 2>/dev/null; st=$?; assert_nonzero "mkdir --mode invalid fails" "$st"
+cd "$WORK"
+
+# ---------------------------------------------------------------- find --maxdepth / --perm
+mkdir -p findtest/dir1/subdir1 findtest/dir2/subdir2
+printf 'content1\n' > findtest/dir1/file1.txt
+printf 'content2\n' > findtest/dir1/subdir1/file2.txt
+printf 'content3\n' > findtest/dir2/file3.txt
+printf 'content4\n' > findtest/dir2/subdir2/file4.txt
+chmod 644 findtest/dir1/file1.txt findtest/dir2/file3.txt
+chmod 600 findtest/dir1/subdir1/file2.txt findtest/dir2/subdir2/file4.txt
+out=$("$SB" find -r 'content' findtest); assert_status "find -r all" 0 $?
+assert_eq "find -r all count" "4" "$(printf '%s\n' "$out" | "$HOST_WC" -l | tr -d ' ')"
+out=$("$SB" find -r --maxdepth 2 'content' findtest); assert_status "find --maxdepth 2" 0 $?
+assert_eq "find --maxdepth 2 count" "2" "$(printf '%s\n' "$out" | "$HOST_WC" -l | tr -d ' ')"
+assert_contains "find --maxdepth 2 file1" "$out" "file1.txt"
+assert_contains "find --maxdepth 2 file3" "$out" "file3.txt"
+assert_not_contains "find --maxdepth 2 no file2" "$out" "file2.txt"
+out=$("$SB" find -r --perm 644 'content' findtest); assert_status "find --perm 644" 0 $?
+assert_eq "find --perm 644 count" "2" "$(printf '%s\n' "$out" | "$HOST_WC" -l | tr -d ' ')"
+assert_contains "find --perm 644 file1" "$out" "file1.txt"
+assert_contains "find --perm 644 file3" "$out" "file3.txt"
+out=$("$SB" find -r --perm=600 'content' findtest); assert_status "find --perm=600" 0 $?
+assert_eq "find --perm=600 count" "2" "$(printf '%s\n' "$out" | "$HOST_WC" -l | tr -d ' ')"
+assert_contains "find --perm=600 file2" "$out" "file2.txt"
+assert_contains "find --perm=600 file4" "$out" "file4.txt"
+out=$("$SB" find -r --maxdepth 2 --perm 600 'content' findtest); st=$?
+assert_status "find --maxdepth 2 --perm 600 no match" 1 "$st"
+out=$("$SB" find -r --maxdepth 2 --perm 644 'content' findtest); assert_status "find --maxdepth --perm combined" 0 $?
+assert_eq "find --maxdepth --perm count" "2" "$(printf '%s\n' "$out" | "$HOST_WC" -l | tr -d ' ')"
 cd "$WORK"
 
 # ---------------------------------------------------------------- sys_ops
