@@ -17,7 +17,7 @@ musl builds plus the size report.
 What is covered
 ---------------
 
-``tests/run_tests.sh`` is a POSIX ``sh`` harness (525 assertions) using a
+``tests/run_tests.sh`` is a POSIX ``sh`` harness (563 assertions) using a
 temporary working directory. It covers:
 
 - every primary command and alias, invoked both as ``smallbox <cmd>`` and
@@ -28,6 +28,10 @@ temporary working directory. It covers:
   ``-`` and via no operand;
 - MD5/SHA-1/SHA-256 and Base64 against the host ``md5sum``/``sha1sum``/
   ``sha256sum`` reference tools;
+- light fuzzing of ``perm`` (symbolic modes), ``replace`` (classes,
+  ranges, complements, escapes), ``cut`` (fields/ranges/complements),
+  ``sort`` (numeric/reverse/unique/key), ``unique`` (count/dup/unique),
+  and ``top``/``bottom`` (edge counts);
 - ``make install``/``uninstall`` into a temporary ``HOME``/``PREFIX``,
   including shell-config block insertion and removal.
 

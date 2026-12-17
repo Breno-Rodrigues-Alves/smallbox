@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        libc: [ glibc ]
+        sanitize: [ false, true ]
+        include:
+          - libc: musl
+            sanitize: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y gcc make binutils musl-tools
+
+      - name: Build (${{ matrix.libc }}${{ matrix.sanitize && ' + sanitizers' || '' }})
+        run: |
+          if [ "${{ matrix.sanitize }}" = "true" ]; then
+            make clean
+            make CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" all LIBC=glibc
+          else
+            make clean
+            make all LIBC="${{ matrix.libc }}"
+          fi
+
+      - name: Run tests
+        run: make test LIBC="${{ matrix.libc }}"
+
+      - name: Size report
+        run: make size LIBC="${{ matrix.libc }}"
+
+      - name: Musl build and test (when libc=musl)
+        if: matrix.libc == 'musl'
+        run: |
+          make clean
+          make all LIBC=musl CC=musl-gcc
+          make test LIBC=musl CC=musl-gcc
+          make size LIBC=musl CC=musl-gcc
+
+  dist:
+    runs-on: ubuntu-latest
+    needs: build-test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y gcc make binutils musl-tools
+
+      - name: Build source and static tarballs
+        run: make dist

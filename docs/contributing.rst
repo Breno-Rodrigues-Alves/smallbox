@@ -38,7 +38,7 @@ Testing your change
     make test
     make size
 
-All 525 test assertions must pass, and the build must be warning-free.
+All 563 test assertions must pass, and the build must be warning-free.
 If you change behavior that the GNU/BusyBox equivalents define, match
 their observable behavior (including exit statuses) unless there is a
 documented reason not to.

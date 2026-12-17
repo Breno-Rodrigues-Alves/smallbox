@@ -820,6 +820,84 @@ done
 printf 'x\n' | "$SB" find '[' >/dev/null 2>&1; st=$?; assert_nonzero "grep invalid regex fails" "$st"
 cd "$WORK"
 
+# ---------------------------------------------------------------- fuzzing (light)
+mkdir -p fuzz
+cd fuzz
+printf 'a\nb\nc\na\nb\na\n' > fuzz_adj.txt
+printf '1:2:3:4:5\n' > fuzz_colon.txt
+printf 'x\ty\tz\n' > fuzz_tab.txt
+
+# chmod symbolic modes: valid, invalid, edge cases
+"$SB" perm u+x fuzz_adj.txt >/dev/null 2>&1; assert_status "fuzz perm u+x" 0 $?
+"$SB" perm a-w fuzz_adj.txt >/dev/null 2>&1; assert_status "fuzz perm a-w" 0 $?
+"$SB" perm ugo+rwx fuzz_adj.txt >/dev/null 2>&1; assert_status "fuzz perm ugo+rwx" 0 $?
+"$SB" perm u+x,g-w,o=r fuzz_adj.txt >/dev/null 2>&1; assert_status "fuzz perm composite" 0 $?
+"$SB" perm 'u+x' fuzz_adj.txt >/dev/null 2>&1; assert_status "fuzz perm quoted symbolic" 0 $?
+"$SB" perm invalid!!! fuzz_adj.txt >/dev/null 2>&1; st=$?; assert_nonzero "fuzz perm invalid mode fails" "$st"
+"$SB" perm '' fuzz_adj.txt >/dev/null 2>&1; st=$?; assert_nonzero "fuzz perm empty mode fails" "$st"
+
+# tr / replace: classes, ranges, complements, escapes
+out=$(printf 'AbC123\n' | "$SB" replace '[:upper:]' '[:lower:]'); assert_eq "fuzz tr upper->lower" "abc123" "$out"
+out=$(printf 'AbC123\n' | "$SB" replace '[:lower:]' '[:upper:]'); assert_eq "fuzz tr lower->upper" "ABC123" "$out"
+out=$(printf 'AbC123\n' | "$SB" replace '[:digit:]' '#'); assert_eq "fuzz tr digit->hash" "AbC###" "$out"
+out=$(printf 'AbC123\n' | "$SB" replace -c '[:digit:]' '#'); assert_eq "fuzz tr complement digit" "###123#" "$out"
+out=$(printf 'aaabbbccc\n' | "$SB" replace -s a); assert_eq "fuzz tr squeeze" "abbbccc" "$out"
+out=$(printf 'aaabbbccc\n' | "$SB" replace -d a); assert_eq "fuzz tr delete" "bbbccc" "$out"
+out=$(printf 'a\tb\tc\n' | "$SB" replace '\t' '|'); assert_eq "fuzz tr tab escape" "a|b|c" "$out"
+out=$(printf 'hello\n' | "$SB" replace -c '[:alpha:]' '-'); assert_eq "fuzz tr complement alpha" "hello-" "$out"
+out=$(printf '\n' | "$SB" replace a X); assert_eq "fuzz tr empty input" "" "$out"
+"$SB" replace >/dev/null 2>&1; st=$?; assert_nonzero "fuzz tr no operands fails" "$st"
+"$SB" replace a >/dev/null 2>&1; st=$?; assert_nonzero "fuzz tr missing set2 fails" "$st"
+
+# cut: ranges, complements, delimiters
+out=$(printf '1:2:3:4:5\n' | "$SB" cut -d: -f1,5); assert_eq "fuzz cut f1,5" "1:5" "$out"
+out=$(printf '1:2:3:4:5\n' | "$SB" cut -d: -f2-4); assert_eq "fuzz cut f2-4" "2:3:4" "$out"
+out=$(printf '1:2:3:4:5\n' | "$SB" cut -d: -f3-); assert_eq "fuzz cut f3-" "3:4:5" "$out"
+out=$(printf '1:2:3:4:5\n' | "$SB" cut -d: --complement -f3); assert_eq "fuzz cut complement f3" "1:2:4:5" "$out"
+out=$(printf '1:2:3:4:5\n' | "$SB" cut -d: -s -f9); assert_eq "fuzz cut suppress missing" "" "$out"
+out=$(printf '12345\n' | "$SB" cut -c2-4); assert_eq "fuzz cut c2-4" "234" "$out"
+out=$(printf '12345\n' | "$SB" cut -b1-3); assert_eq "fuzz cut b1-3" "123" "$out"
+"$SB" cut >/dev/null 2>&1; st=$?; assert_nonzero "fuzz cut no list fails" "$st"
+
+# sort: numeric, reverse, unique, key
+printf 'banana\napple\ncherry\napple\n' > fuzz_sort.txt
+out=$("$SB" sort -u fuzz_sort.txt); assert_eq "fuzz sort -u" "apple
+banana
+cherry" "$out"
+out=$("$SB" sort -r fuzz_sort.txt); assert_contains "fuzz sort -r first" "$out" "cherry"
+printf '10\n2\n-5\n33\n' > fuzz_nums.txt
+out=$("$SB" sort -n fuzz_nums.txt); assert_eq "fuzz sort -n" "-5
+2
+10
+33" "$out"
+printf 'x:2\ny:10\nz:1\n' > fuzz_key.txt
+out=$("$SB" sort -t: -k2 -n fuzz_key.txt); assert_eq "fuzz sort key numeric" "z:1
+x:2
+y:10" "$out"
+
+# uniq: count, duplicates, unique, case
+printf 'a\nb\nb\na\nb\n' > fuzz_uniq.txt
+out=$("$SB" unique -c fuzz_uniq.txt); assert_eq "fuzz uniq -c" "      1 a
+      2 b
+      1 a
+      1 b" "$out"
+out=$("$SB" unique -d fuzz_uniq.txt); assert_eq "fuzz uniq -d" "b" "$out"
+out=$("$SB" unique -u fuzz_uniq.txt); assert_eq "fuzz uniq -u" "a
+a
+b" "$out"
+out=$("$SB" unique -i fuzz_uniq.txt); assert_status "fuzz uniq -i" 0 $?
+
+# head/tail edge cases
+printf '1\n2\n3\n' > fuzz_twelve.txt
+out=$("$SB" top -n 0 fuzz_twelve.txt); assert_eq "fuzz top -n 0" "" "$out"
+out=$("$SB" bottom -n 0 fuzz_twelve.txt); assert_eq "fuzz bottom -n 0" "" "$out"
+out=$("$SB" top -n -1 fuzz_twelve.txt); assert_eq "fuzz top -n -1" "1
+2" "$(printf '%s\n' "$out")"
+out=$("$SB" bottom -n +2 fuzz_twelve.txt); assert_eq "fuzz bottom -n +2" "2
+3" "$(printf '%s\n' "$out")"
+
+cd "$WORK"
+
 # ---------------------------------------------------------------- install/uninstall
 if [ -x "$HOST_MAKE" ] || command -v "$HOST_MAKE" >/dev/null 2>&1; then
     INST_PREFIX="$WORK/prefix"

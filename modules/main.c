@@ -349,12 +349,6 @@ int main(int argc, char **argv)
             rc = 0;
             goto done;
         }
-        if (eff_argc > 1 && eff_argv[1] &&
-            (strcmp(eff_argv[1], "--help") == 0 || strcmp(eff_argv[1], "-h") == 0) &&
-            strcmp(eff_argv[0], "env") != 0) {
-            /* Let the command itself handle --help when it supports it;
-               otherwise dispatch normally below. */
-        }
     }
 
     rc = entry->fn(eff_argc, eff_argv);

@@ -565,7 +565,7 @@ int cmd_list(int argc, char **argv)
 {
     struct list_opts o;
     int i, rc = 0, seen_dashdash = 0;
-    int first_op = argc;
+    int first_op = 1;
     const char *prog = argc > 0 ? argv[0] : "ls";
     memset(&o, 0, sizeof(o));
     o.prog = prog;
@@ -576,7 +576,6 @@ int cmd_list(int argc, char **argv)
             break;
         if (strcmp(a, "--") == 0) {
             seen_dashdash = 1;
-            first_op = i + 1;
             break;
         }
         if (a[0] != '-' || a[1] == '\0')
@@ -604,10 +603,6 @@ int cmd_list(int argc, char **argv)
                 return 1;
             }
         }
-        if (i + 1 >= argc)
-            first_op = argc;
-        else
-            first_op = i + 1;
     }
     /* Recompute first operand robustly. */
     first_op = 1;

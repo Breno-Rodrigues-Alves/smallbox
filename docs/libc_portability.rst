@@ -41,4 +41,6 @@ Verifying both libcs
 runs a clean build, the full test suite, and the size report for glibc,
 and repeats for musl when ``musl-gcc`` is available (otherwise it reports
 that the musl build was skipped). CI (``.github/workflows/ci.yml``)
-exercises both libcs on Ubuntu.
+exercises both libcs on Ubuntu: it builds and tests glibc (with and
+without AddressSanitizer/UBSanitizer) and musl, and produces the source
+and static release tarballs via ``make dist``.
