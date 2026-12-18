@@ -75,8 +75,24 @@ handle empty inputs, binary data, and lines longer than the internal
     Search lines with POSIX basic/extended regular expressions.
     Supports ``-i``, ``-v``, ``-c``, ``-l``, ``-n``, ``-H``, ``-h``,
     ``-E``, ``-F``, ``-w``, ``-x``, ``-o``, ``--color``, ``-r``/``--recursive``,
-    ``--maxdepth N`` (limit recursion depth), and ``--perm MODE`` (match
-    file permission mode).
+    ``-maxdepth N``/``--maxdepth N`` (limit recursion depth; 0 evaluates
+    only the target path), and ``-perm MODE``/``--perm MODE`` (match file
+    permission mode). ``-perm`` supports prefixes: ``-perm -MODE`` (all
+    bits set), ``-perm /MODE`` or ``-perm +MODE`` (any bit set), and
+    plain ``-perm MODE`` (exact match). Also supports ``-print`` (default
+    action), ``-print0`` (null-separated output), ``-prune`` (do not
+    descend into directories), ``-type f|d|l`` (file type filter),
+    ``-xtype f|d|l`` (like -type but follows symlinks), ``-path PATTERN``/
+    ``-wholename PATTERN`` (match full path against glob), ``-uid N``
+    (match owner UID), ``-empty`` (empty files/dirs), ``-depth``
+    (post-order traversal), ``-xdev`` (do not cross filesystems),
+    ``-delete`` (remove matches, implies -depth), ``-printf FORMAT``
+    (with %p %f %m %u %U %g %G and \\n/\\t escapes), negation with ``!``
+    or ``-not``, and grouping with \\( ... \\) and ``-o``/``-or``.
+    When used with filters and no pattern, works POSIX-style (e.g.
+    ``find /tmp -maxdepth 0 -perm -002``) without requiring a pattern
+    argument. Predicates may appear before or after paths on the command
+    line (Debian bootclean.sh style: ``find /tmp -maxdepth 0 -perm -002``).
 
 ``cut``
     Cut fields (``-f`` with ``-d`` delimiter), byte ranges (``-b``), or

@@ -510,6 +510,203 @@ out=$("$SB" find -r --maxdepth 2 --perm 600 'content' findtest); st=$?
 assert_status "find --maxdepth 2 --perm 600 no match" 1 "$st"
 out=$("$SB" find -r --maxdepth 2 --perm 644 'content' findtest); assert_status "find --maxdepth --perm combined" 0 $?
 assert_eq "find --maxdepth --perm count" "2" "$(printf '%s\n' "$out" | "$HOST_WC" -l | tr -d ' ')"
+
+# ---------------------------------------------------------------- find single-dash and perm prefixes
+mkdir -p findtest2/dir1/subdir1 findtest2/dir2/subdir2
+printf 'content1\n' > findtest2/dir1/file1.txt
+printf 'content2\n' > findtest2/dir1/subdir1/file2.txt
+printf 'content3\n' > findtest2/dir2/file3.txt
+printf 'content4\n' > findtest2/dir2/subdir2/file4.txt
+chmod 644 findtest2/dir1/file1.txt findtest2/dir2/file3.txt
+chmod 600 findtest2/dir1/subdir1/file2.txt findtest2/dir2/subdir2/file4.txt
+chmod 602 findtest2/dir2/file3.txt
+
+# single-dash -maxdepth
+out=$("$SB" find -r -maxdepth 0 findtest2/dir1); assert_status "find -maxdepth 0 (single dash)" 0 $?
+assert_eq "find -maxdepth 0 output" "findtest2/dir1" "$out"
+out=$("$SB" find -r -maxdepth 2 'content' findtest2); assert_status "find -maxdepth 2 with pattern" 0 $?
+assert_eq "find -maxdepth 2 count" "2" "$(printf '%s\n' "$out" | "$HOST_WC" -l | tr -d ' ')"
+assert_not_contains "find -maxdepth 2 no deep files" "$out" "file2.txt"
+
+# single-dash -perm with prefixes
+out=$("$SB" find -r -perm -002 findtest2); assert_status "find -perm -002 (all bits)" 0 $?
+assert_eq "find -perm -002 count" "1" "$(printf '%s\n' "$out" | "$HOST_WC" -l | tr -d ' ')"
+assert_contains "find -perm -002 file3" "$out" "file3.txt"
+out=$("$SB" find -r -perm /002 findtest2); assert_status "find -perm /002 (any bit)" 0 $?
+assert_eq "find -perm /002 count" "1" "$(printf '%s\n' "$out" | "$HOST_WC" -l | tr -d ' ')"
+assert_contains "find -perm /002 file3" "$out" "file3.txt"
+out=$("$SB" find -r -perm 602 findtest2); assert_status "find -perm 602 (exact)" 0 $?
+assert_eq "find -perm 602 count" "1" "$(printf '%s\n' "$out" | "$HOST_WC" -l | tr -d ' ')"
+
+# double-dash with prefixes
+out=$("$SB" find -r --perm=-002 findtest2); assert_status "find --perm=-002" 0 $?
+assert_eq "find --perm=-002 count" "1" "$(printf '%s\n' "$out" | "$HOST_WC" -l | tr -d ' ')"
+out=$("$SB" find -r --perm=/002 findtest2); assert_status "find --perm=/002" 0 $?
+assert_eq "find --perm=/002 count" "1" "$(printf '%s\n' "$out" | "$HOST_WC" -l | tr -d ' ')"
+
+# POSIX style: no pattern required, -maxdepth 0 on /tmp
+out=$("$SB" find -r -maxdepth 0 /tmp); assert_status "find POSIX -maxdepth 0 /tmp" 0 $?
+assert_contains "find POSIX lists /tmp" "$out" "/tmp"
+
+# Debian style: path BEFORE predicates (find /tmp -maxdepth 0 -perm -002)
+out=$("$SB" find /tmp -maxdepth 0 -perm -002); assert_status "find path-before-predicates /tmp" 0 $?
+assert_contains "find path-before-predicates lists /tmp" "$out" "/tmp"
+
+# combined single-dash -maxdepth and -perm
+out=$("$SB" find -r -maxdepth 1 -perm 644 findtest2); assert_status "find -maxdepth 1 -perm 644" 0 $?
+[ -z "$out" ]; assert_status "find -maxdepth 1 -perm 644 empty" 0 $?
+
+# ---------------------------------------------------------------- find -print / -print0 / -prune / -type / ! / -not
+mkdir -p findtest3/dir1/subdir findtest3/dir2
+printf 'file1\n' > findtest3/dir1/file1.txt
+printf 'file2\n' > findtest3/dir1/file2.log
+printf 'file3\n' > findtest3/dir2/file3.txt
+ln -s dir1 findtest3/link_to_dir
+chmod 644 findtest3/dir1/file1.txt findtest3/dir2/file3.txt
+chmod 600 findtest3/dir1/file2.log
+
+# -type f
+out=$("$SB" find -r -type f findtest3); assert_status "find -type f" 0 $?
+assert_eq "find -type f count" "3" "$(printf '%s\n' "$out" | "$HOST_WC" -l | tr -d ' ')"
+
+# -type d
+out=$("$SB" find -r -type d findtest3); assert_status "find -type d" 0 $?
+assert_eq "find -type d count" "4" "$(printf '%s\n' "$out" | "$HOST_WC" -l | tr -d ' ')"
+
+# -type l
+out=$("$SB" find -r -type l findtest3); assert_status "find -type l" 0 $?
+assert_eq "find -type l count" "1" "$(printf '%s\n' "$out" | "$HOST_WC" -l | tr -d ' ')"
+
+# ! -type l (negation with !)
+out=$("$SB" find -r '!' -type l findtest3); assert_status "find ! -type l" 0 $?
+assert_eq "find ! -type l count" "7" "$(printf '%s\n' "$out" | "$HOST_WC" -l | tr -d ' ')"
+
+# -not -type l (negation with -not)
+out=$("$SB" find -r -not -type l findtest3); assert_status "find -not -type l" 0 $?
+assert_eq "find -not -type l count" "7" "$(printf '%s\n' "$out" | "$HOST_WC" -l | tr -d ' ')"
+
+# -print (default behavior)
+out=$("$SB" find -r -type f -print findtest3); assert_status "find -type f -print" 0 $?
+assert_eq "find -type f -print count" "3" "$(printf '%s\n' "$out" | "$HOST_WC" -l | tr -d ' ')"
+
+# -print0 (null separator)
+out=$("$SB" find -r -type f -print0 findtest3); assert_status "find -type f -print0" 0 $?
+assert_contains "find -print0 has null sep" "$(printf '%s' "$out" | od -c | head -1)" "000"
+
+# -prune (don't descend)
+out=$("$SB" find -r -type d -prune findtest3); assert_status "find -type d -prune" 0 $?
+assert_eq "find -type d -prune count" "1" "$(printf '%s\n' "$out" | "$HOST_WC" -l | tr -d ' ')"
+assert_contains "find -type d -prune only root" "$out" "findtest3"
+
+# -maxdepth 0 -print0 on /tmp (Debian bootclean.sh style)
+out=$("$SB" find /tmp -maxdepth 0 -print0); assert_status "find /tmp -maxdepth 0 -print0" 0 $?
+assert_contains "find /tmp -maxdepth 0 -print0 lists /tmp" "$out" "/tmp"
+
+# ---------------------------------------------------------------- find -printf / -depth / -xdev / -empty / -delete
+mkdir -p findtest4/dir1/subdir findtest4/dir2
+printf 'file1\n' > findtest4/dir1/file1.txt
+printf 'file2\n' > findtest4/dir1/file2.log
+touch findtest4/dir1/empty.txt
+mkdir findtest4/emptydir
+chmod 644 findtest4/dir1/file1.txt findtest4/dir2 2>/dev/null || true
+
+# -printf %p %f %m %u %U %g %G (shell interprets \n literally)
+out=$("$SB" find -r -printf '%p %f %m %u %U %g %G\n' findtest4/dir1/file1.txt); assert_status "find -printf all specifiers" 0 $?
+assert_contains "find -printf path" "$out" "file1.txt"
+assert_contains "find -printf basename" "$out" "file1.txt"
+assert_contains "find -printf mode" "$out" "0644"
+assert_contains "find -printf uid" "$out" "$(id -u)"
+assert_contains "find -printf gid num" "$out" "$(id -g)"
+
+# -printf %f (basename) only
+out=$("$SB" find -r -printf '%f\n' findtest4/dir1); assert_status "find -printf %f" 0 $?
+assert_contains "find -printf %f file1" "$out" "file1.txt"
+assert_contains "find -printf %f file2" "$out" "file2.log"
+assert_contains "find -printf %f empty" "$out" "empty.txt"
+
+# -printf with tab (shell interprets \t)
+TAB_CHAR=$(printf '\t')
+out=$("$SB" find -r -printf "%p${TAB_CHAR}%m\n" findtest4/dir1/file1.txt); assert_status "find -printf tab" 0 $?
+assert_contains "find -printf tab sep" "$out" "$TAB_CHAR"
+
+# -depth (post-order: contents before directory)
+out=$("$SB" find -r -depth findtest4/dir1); assert_status "find -depth" 0 $?
+# In depth-first, directory contents appear before the directory itself
+assert_contains "find -depth shows subdir" "$out" "subdir"
+assert_contains "find -depth shows dir1 last" "$out" "findtest4/dir1"
+last_line=$(printf '%s\n' "$out" | "$HOST_AWK" 'END{print}')
+[ "$last_line" = "findtest4/dir1" ]; assert_status "find -depth dir1 is last" 0 $?
+
+# -empty (empty regular files and empty directories)
+out=$("$SB" find -r -empty findtest4); assert_status "find -empty" 0 $?
+assert_contains "find -empty file" "$out" "empty.txt"
+assert_contains "find -empty dir" "$out" "emptydir"
+
+# -delete (implies -depth): remove matching empty files/dirs
+out=$("$SB" find -r -empty -delete findtest4/emptydir); assert_status "find -delete empty dir" 0 $?
+[ ! -d findtest4/emptydir ]; assert_status "find -delete removed emptydir" 0 $?
+
+# -delete with -type f (remove a specific file by path, no -name needed)
+touch findtest4/dir1/deleteme.txt
+out=$("$SB" find -r -type f findtest4/dir1/deleteme.txt -delete); assert_status "find -delete -type f" 0 $?
+[ ! -f findtest4/dir1/deleteme.txt ]; assert_status "find -delete removed file" 0 $?
+
+# Grouping with \( ... \), -o / -or, ! / -not
+out=$("$SB" find -r '(' -type f -o -type d ')' findtest4/dir1); assert_status "find grouping parens" 0 $?
+assert_eq "find grouping count" "5" "$(printf '%s\n' "$out" | "$HOST_WC" -l | tr -d ' ')"
+
+# -or operator
+out=$("$SB" find -r -type f -or -type d findtest4/dir1); assert_status "find -or operator" 0 $?
+assert_eq "find -or count" "5" "$(printf '%s\n' "$out" | "$HOST_WC" -l | tr -d ' ')"
+
+# ---------------------------------------------------------------- find -path / -wholename / -uid / -xtype
+mkdir -p findtest5/dir1/subdir findtest5/dir2
+printf 'file1\n' > findtest5/dir1/file1.txt
+printf 'file2\n' > findtest5/dir1/file2.log
+touch findtest5/dir1/empty.txt
+ln -s dir1 findtest5/link_to_dir
+chmod 644 findtest5/dir1/file1.txt findtest5/dir2 2>/dev/null || true
+
+# -path PATTERN: match full path against glob
+out=$("$SB" find -r -path '*/file1.txt' findtest5); assert_status "find -path" 0 $?
+assert_contains "find -path matches" "$out" "file1.txt"
+assert_not_contains "find -path no file2" "$out" "file2.log"
+
+# -wholename PATTERN (alias for -path)
+out=$("$SB" find -r -wholename '*/file2.log' findtest5); assert_status "find -wholename" 0 $?
+assert_contains "find -wholename matches" "$out" "file2.log"
+
+# -path with parentheses and -delete
+out=$("$SB" find -r '(' -path '*/empty.txt' ')' -delete findtest5); assert_status "find -path -delete" 0 $?
+[ ! -f findtest5/dir1/empty.txt ]; assert_status "find -path -delete removed" 0 $?
+
+# -uid N: match files owned by current user
+CUR_UID=$(id -u)
+out=$("$SB" find -r -uid "$CUR_UID" findtest5); assert_status "find -uid" 0 $?
+assert_contains "find -uid matches" "$out" "file1.txt"
+
+# -uid with invalid arg
+out=$("$SB" find -r -uid notanumber findtest5 2>&1); st=$?
+assert_nonzero "find -uid invalid fails" "$st"
+
+# -xtype f: follows symlinks, broken symlink is type l
+ln -s nonexistent_target findtest5/broken_link 2>/dev/null || true
+out=$("$SB" find -r -xtype f findtest5); assert_status "find -xtype f" 0 $?
+assert_contains "find -xtype f regular files" "$out" "file1.txt"
+assert_not_contains "find -xtype f no broken link" "$out" "broken_link"
+
+# -xtype l: broken symlink is type l
+out=$("$SB" find -r -xtype l findtest5); assert_status "find -xtype l" 0 $?
+assert_contains "find -xtype l broken link" "$out" "broken_link"
+
+# -xtype d: symlink to directory matches type d
+out=$("$SB" find -r -xtype d findtest5); assert_status "find -xtype d" 0 $?
+assert_contains "find -xtype d symlink to dir" "$out" "link_to_dir"
+
+# Combined: -path and -uid and parentheses
+out=$("$SB" find -r '(' -path '*/file1.txt' ')' -uid "$CUR_UID" findtest5); assert_status "find -path -uid combined" 0 $?
+assert_contains "find -path -uid matches" "$out" "file1.txt"
+
 cd "$WORK"
 
 # ---------------------------------------------------------------- sys_ops

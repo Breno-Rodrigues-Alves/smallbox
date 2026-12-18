@@ -11,6 +11,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <pwd.h>
+#include <grp.h>
+#include <fnmatch.h>
 
 typedef int (*stream_fn_t)(FILE *fp, const char *name, void *ctx);
 
@@ -792,10 +795,113 @@ struct grep_ctx {
     int maxdepth;
     mode_t perm_mode;
     int have_perm;
+    int perm_any;   /* 0 = exact match, 1 = any bit set (/ or +), 2 = all bits set (-) */
+    int list_mode;  /* 1 = list matching files (POSIX find style, no pattern required) */
+    int print0;     /* 1 = separate results with \0 instead of \n */
+    int do_print;   /* 1 = print matching paths (default true in list mode) */
+    int prune;      /* 1 = do not descend into directories */
+    int have_type;
+    int type_want_dir;
+    int type_want_reg;
+    int type_want_link;
+    int type_negated;
+    int negate_next; /* 1 = next predicate is negated (! or -not) */
+    int xdev;       /* 1 = do not cross filesystem boundaries */
+    int depth_first;/* 1 = process directory contents before directory itself (-depth) */
+    int has_action; /* 1 = an explicit action (-print/-print0/-printf/-delete) was given */
+    dev_t root_dev; /* device of the starting path (for -xdev) */
+    uid_t uid;      /* -uid N value */
+    int have_uid;   /* 1 = -uid was specified */
+    struct expr *root; /* expression tree root */
     int found;
     int had_error;
     const char *prog;
 };
+
+/* ---------- find expression evaluation ---------- */
+
+enum expr_nodetype {
+    EXPR_AND,        /* implicit AND between adjacent predicates */
+    EXPR_OR,         /* -o / -or */
+    EXPR_NOT,        /* ! / -not */
+    EXPR_TEST_PERM,  /* -perm MODE */
+    EXPR_TEST_TYPE,  /* -type f|d|l */
+    EXPR_TEST_EMPTY, /* -empty */
+    EXPR_TEST_MAXDEPTH, /* -maxdepth N */
+    EXPR_TEST_PATH,  /* -path / -wholename PATTERN */
+    EXPR_TEST_UID,   /* -uid N */
+    EXPR_TEST_XTYPE, /* -xtype f|d|l */
+    EXPR_ACTION_PRINT,   /* -print */
+    EXPR_ACTION_PRINT0,  /* -print0 */
+    EXPR_ACTION_PRINTF,  /* -printf FORMAT */
+    EXPR_ACTION_DELETE,  /* -delete */
+    EXPR_ACTION_PRUNE,   /* -prune */
+};
+
+struct expr {
+    enum expr_nodetype type;
+    mode_t perm_mode;
+    int perm_any;
+    char type_char;
+    char xtype_char;
+    int maxdepth;
+    const char *path_pattern;
+    uid_t uid;
+    const char *printf_fmt;
+    struct expr *left;
+    struct expr *right;
+    struct expr *child; /* for EXPR_NOT */
+};
+
+static struct expr *expr_new(enum expr_nodetype type)
+{
+    struct expr *e = (struct expr *)calloc(1, sizeof(struct expr));
+    if (!e)
+        return NULL;
+    e->type = type;
+    return e;
+}
+
+static void expr_free(struct expr *e)
+{
+    if (!e)
+        return;
+    expr_free(e->left);
+    expr_free(e->right);
+    expr_free(e->child);
+    if (e->type == EXPR_ACTION_PRINTF && e->printf_fmt)
+        free((void *)e->printf_fmt);
+    free(e);
+}
+
+static struct expr *expr_and(struct expr *left, struct expr *right)
+{
+    struct expr *e = expr_new(EXPR_AND);
+    if (!e)
+        return NULL;
+    e->left = left;
+    e->right = right;
+    return e;
+}
+
+static struct expr *expr_or(struct expr *left, struct expr *right)
+{
+    struct expr *e = expr_new(EXPR_OR);
+    if (!e)
+        return NULL;
+    e->left = left;
+    e->right = right;
+    return e;
+}
+
+static struct expr *expr_not(struct expr *child)
+{
+    struct expr *e = expr_new(EXPR_NOT);
+    if (!e)
+        return NULL;
+    e->child = child;
+    return e;
+}
 
 static int grep_stream(FILE *fp, const char *name, void *vctx)
 {
@@ -891,9 +997,223 @@ static int grep_stream(FILE *fp, const char *name, void *vctx)
     return 0;
 }
 
-static int grep_path_recursive(const char *path, struct grep_ctx *ctx, int depth);
+static int grep_path_recursive(const char *path, struct grep_ctx *ctx, int depth,
+                               dev_t root_dev);
 
-static int grep_path_recursive(const char *path, struct grep_ctx *ctx, int depth)
+static int type_matches(mode_t st_mode, struct grep_ctx *ctx)
+{
+    if (!ctx->have_type)
+        return 1;
+    int match = 0;
+    if (ctx->type_want_dir && S_ISDIR(st_mode)) match = 1;
+    if (ctx->type_want_reg && S_ISREG(st_mode)) match = 1;
+    if (ctx->type_want_link && S_ISLNK(st_mode)) match = 1;
+    if (ctx->type_negated)
+        match = !match;
+    return match;
+}
+
+/* xtype like type but follows symlinks: if path is a symlink, stat the target.
+   If the link is broken, treat it as type 'l'. */
+static int xtype_matches(const char *path, struct grep_ctx *ctx)
+{
+    if (!ctx->have_type)
+        return 1;
+    struct stat st;
+    if (lstat(path, &st) != 0)
+        return 0;
+    int match = 0;
+    if (S_ISLNK(st.st_mode)) {
+        /* Follow symlink target */
+        if (stat(path, &st) == 0) {
+            if (ctx->type_want_dir && S_ISDIR(st.st_mode)) match = 1;
+            if (ctx->type_want_reg && S_ISREG(st.st_mode)) match = 1;
+            if (ctx->type_want_link && S_ISLNK(st.st_mode)) match = 1;
+        } else {
+            /* Broken symlink: consider type 'l' */
+            if (ctx->type_want_link) match = 1;
+        }
+    } else {
+        if (ctx->type_want_dir && S_ISDIR(st.st_mode)) match = 1;
+        if (ctx->type_want_reg && S_ISREG(st.st_mode)) match = 1;
+        if (ctx->type_want_link && S_ISLNK(st.st_mode)) match = 1;
+    }
+    if (ctx->type_negated)
+        match = !match;
+    return match;
+}
+
+/* Evaluate an expression tree for a given path. Returns 1 if true. */
+static int eval_expr(const char *path, struct expr *e, struct grep_ctx *ctx)
+{
+    if (!e)
+        return 1;
+    /* Actions don't need a stat; they always succeed when reached. */
+    if (e->type >= EXPR_ACTION_PRINT && e->type <= EXPR_ACTION_PRUNE)
+        return 1;
+    struct stat st;
+    if (lstat(path, &st) != 0)
+        return 0;
+    switch (e->type) {
+    case EXPR_AND:
+        return eval_expr(path, e->left, ctx) && eval_expr(path, e->right, ctx);
+    case EXPR_OR:
+        return eval_expr(path, e->left, ctx) || eval_expr(path, e->right, ctx);
+    case EXPR_NOT:
+        return !eval_expr(path, e->child, ctx);
+    case EXPR_TEST_PERM:
+        if (e->perm_any == 0)          /* exact: (st_mode & 07777) == mode */
+            return (st.st_mode & 07777) == e->perm_mode;
+        if (e->perm_any == 1)          /* any bit: (st_mode & mode) != 0  (/ or +) */
+            return (st.st_mode & e->perm_mode) != 0;
+        /* perm_any == 2: all bits: (st_mode & mode) == mode  (-) */
+        return (st.st_mode & e->perm_mode) == e->perm_mode;
+    case EXPR_TEST_TYPE:
+        return type_matches(st.st_mode, ctx);
+    case EXPR_TEST_PATH:
+        if (!ctx->have_type && !e->path_pattern)
+            return 1;
+        if (e->path_pattern)
+            return fnmatch(e->path_pattern, path, 0) == 0;
+        return 1;
+    case EXPR_TEST_UID:
+        return st.st_uid == e->uid;
+    case EXPR_TEST_XTYPE:
+        return xtype_matches(path, ctx);
+    case EXPR_TEST_EMPTY:
+        if (S_ISDIR(st.st_mode)) {
+            DIR *d = opendir(path);
+            if (!d)
+                return 0;
+            struct dirent *de;
+            int empty = 1;
+            while ((de = readdir(d)) != NULL) {
+                if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+                    continue;
+                empty = 0;
+                break;
+            }
+            closedir(d);
+            return empty;
+        }
+        if (S_ISREG(st.st_mode))
+            return st.st_size == 0;
+        return 0;
+    case EXPR_TEST_MAXDEPTH:
+        /* maxdepth is handled during traversal, not per-node evaluation */
+        return 1;
+    case EXPR_ACTION_PRINT:
+    case EXPR_ACTION_PRINT0:
+    case EXPR_ACTION_PRINTF:
+    case EXPR_ACTION_DELETE:
+    case EXPR_ACTION_PRUNE:
+        /* Actions always succeed when reached */
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static void print_path(const char *path, struct grep_ctx *ctx)
+{
+    printf("%s%s", path, ctx->print0 ? "\0" : "\n");
+    ctx->found = 1;
+}
+
+/* Execute actions for a matching file/directory */
+static void do_action(const char *path, struct stat *st, struct expr *e,
+                      struct grep_ctx *ctx)
+{
+    if (!e)
+        return;
+    switch (e->type) {
+    case EXPR_AND:
+        do_action(path, st, e->left, ctx);
+        do_action(path, st, e->right, ctx);
+        break;
+    case EXPR_OR:
+        /* Only execute actions on the side that matched; but since we
+           only call do_action when the whole expr is true, execute both. */
+        do_action(path, st, e->left, ctx);
+        do_action(path, st, e->right, ctx);
+        break;
+    case EXPR_NOT:
+        do_action(path, st, e->child, ctx);
+        break;
+    case EXPR_ACTION_PRINT:
+        print_path(path, ctx);
+        break;
+    case EXPR_ACTION_PRINT0:
+        ctx->print0 = 1;
+        print_path(path, ctx);
+        break;
+    case EXPR_ACTION_PRINTF: {
+        const char *f = e->printf_fmt;
+        while (*f) {
+            if (*f == '\\' && (f[1] == 'n' || f[1] == 't')) {
+                putchar(f[1] == 'n' ? '\n' : '\t');
+                f += 2;
+            } else if (*f == '%') {
+                f++;
+                switch (*f) {
+                case 'p': fputs(path, stdout); break;
+                case 'f': {
+                    const char *base = sb_base(path);
+                    fputs(base, stdout);
+                    break;
+                }
+                case 'm': printf("%04o", (unsigned)(st->st_mode & 07777)); break;
+                case 'u': {
+                    struct passwd *pw = getpwuid(st->st_uid);
+                    fputs(pw && pw->pw_name ? pw->pw_name : "", stdout);
+                    break;
+                }
+                case 'U': printf("%llu", (unsigned long long)st->st_uid); break;
+                case 'g': {
+                    struct group *gr = getgrgid(st->st_gid);
+                    fputs(gr && gr->gr_name ? gr->gr_name : "", stdout);
+                    break;
+                }
+                case 'G': printf("%llu", (unsigned long long)st->st_gid); break;
+                default: putchar(*f); break;
+                }
+                f++;
+            } else {
+                putchar(*f);
+                f++;
+            }
+        }
+        break;
+    }
+    case EXPR_ACTION_DELETE:
+        if (S_ISDIR(st->st_mode)) {
+            if (rmdir(path) != 0) {
+                fprintf(stderr, "%s: cannot remove directory '%s': %s\n",
+                        ctx->prog, path, strerror(errno));
+                ctx->had_error = 1;
+            } else {
+                ctx->found = 1;
+            }
+        } else {
+            if (unlink(path) != 0) {
+                fprintf(stderr, "%s: cannot remove '%s': %s\n",
+                        ctx->prog, path, strerror(errno));
+                ctx->had_error = 1;
+            } else {
+                ctx->found = 1;
+            }
+        }
+        break;
+    case EXPR_ACTION_PRUNE:
+        /* Prune is handled during traversal, not here */
+        break;
+    default:
+        break;
+    }
+}
+
+static int grep_path_recursive(const char *path, struct grep_ctx *ctx, int depth,
+                               dev_t root_dev)
 {
     struct stat st;
     if (lstat(path, &st) != 0) {
@@ -901,260 +1221,903 @@ static int grep_path_recursive(const char *path, struct grep_ctx *ctx, int depth
         ctx->had_error = 1;
         return 1;
     }
-    if (S_ISDIR(st.st_mode)) {
-        DIR *d = opendir(path);
-        struct dirent *de;
-        int rc = 0;
-        if (!d) {
-            fprintf(stderr, "%s: %s: %s\n", ctx->prog, path, strerror(errno));
-            ctx->had_error = 1;
-            return 1;
+    /* -xdev: do not cross filesystem boundaries */
+    if (ctx->xdev && st.st_dev != root_dev)
+        return 0;
+    int is_dir = S_ISDIR(st.st_mode);
+    int is_reg = S_ISREG(st.st_mode);
+    int is_lnk = S_ISLNK(st.st_mode);
+    /* Evaluate the expression for this path */
+    int matched = eval_expr(path, ctx->root, ctx);
+    if (is_dir) {
+        /* In -depth mode, process children first */
+        if (ctx->depth_first) {
+            /* Decide whether to descend */
+            int descend = 1;
+            if (ctx->prune)
+                descend = 0;
+            if (ctx->maxdepth >= 0 && depth >= ctx->maxdepth)
+                descend = 0;
+            if (descend) {
+                DIR *d = opendir(path);
+                struct dirent *de;
+                int rc = 0;
+                if (!d) {
+                    fprintf(stderr, "%s: %s: %s\n", ctx->prog, path, strerror(errno));
+                    ctx->had_error = 1;
+                    return 1;
+                }
+                while ((de = readdir(d)) != NULL) {
+                    char *child;
+                    if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+                        continue;
+                    if (ctx->maxdepth >= 0 && depth + 1 > ctx->maxdepth)
+                        continue;
+                    child = sb_join(path, de->d_name);
+                    if (!child || grep_path_recursive(child, ctx, depth + 1, root_dev) != 0)
+                        rc = 1;
+                    free(child);
+                    if (ctx->quiet && ctx->found)
+                        break;
+                }
+                closedir(d);
+                if (rc != 0 && !ctx->had_error)
+                    ctx->had_error = 1;
+            }
+            /* Then process the directory itself (not in grep mode) */
+            if (matched && ctx->do_print && !ctx->have_regex && (!ctx->list_mode || ctx->has_action))
+                do_action(path, &st, ctx->root, ctx);
+        } else {
+            /* Default order: process directory first, then children */
+            if (matched && ctx->do_print && !ctx->have_regex && (!ctx->list_mode || ctx->has_action))
+                do_action(path, &st, ctx->root, ctx);
+            /* Prune: do not descend into this directory */
+            if (ctx->prune)
+                return 0;
+            /* Do not descend past maxdepth */
+            if (ctx->maxdepth >= 0 && depth >= ctx->maxdepth)
+                return 0;
+            DIR *d = opendir(path);
+            struct dirent *de;
+            int rc = 0;
+            if (!d) {
+                fprintf(stderr, "%s: %s: %s\n", ctx->prog, path, strerror(errno));
+                ctx->had_error = 1;
+                return 1;
+            }
+            while ((de = readdir(d)) != NULL) {
+                char *child;
+                if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+                    continue;
+                if (ctx->maxdepth >= 0 && depth + 1 > ctx->maxdepth)
+                    continue;
+                child = sb_join(path, de->d_name);
+                if (!child || grep_path_recursive(child, ctx, depth + 1, root_dev) != 0)
+                    rc = 1;
+                free(child);
+                if (ctx->quiet && ctx->found)
+                    break;
+            }
+            closedir(d);
+            if (rc != 0 && !ctx->had_error)
+                ctx->had_error = 1;
         }
-        while ((de = readdir(d)) != NULL) {
-            char *child;
-            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
-                continue;
-            if (ctx->maxdepth >= 0 && depth + 1 > ctx->maxdepth)
-                continue;
-            child = sb_join(path, de->d_name);
-            if (!child || grep_path_recursive(child, ctx, depth + 1) != 0)
-                rc = 1;
-            free(child);
-            if (ctx->quiet && ctx->found)
-                break;
-        }
-        closedir(d);
-        return rc;
+        return 0;
     }
-    if (S_ISREG(st.st_mode)) {
-        if (ctx->have_perm && (st.st_mode & 07777) != ctx->perm_mode)
-            return 0;
-        FILE *fp = fopen(path, "rb");
-        int r;
-        if (!fp) {
-            fprintf(stderr, "%s: %s: %s\n", ctx->prog, path, strerror(errno));
-            ctx->had_error = 1;
-            return 1;
+    if (is_reg || is_lnk) {
+        if (ctx->have_regex) {
+            /* Grep mode: apply find filters first, then search file contents */
+            if (!matched)
+                return 0;
+            FILE *fp = fopen(path, "rb");
+            int r;
+            if (!fp) {
+                fprintf(stderr, "%s: %s: %s\n", ctx->prog, path, strerror(errno));
+                ctx->had_error = 1;
+                return 1;
+            }
+            r = grep_stream(fp, path, ctx);
+            fclose(fp);
+            return r == 2 ? 1 : 0;
         }
-        r = grep_stream(fp, path, ctx);
-        fclose(fp);
-        return r == 2 ? 1 : 0;
+        if (!matched)
+            return 0;
+        if (ctx->list_mode && !ctx->has_action) {
+            print_path(path, ctx);
+            return 0;
+        }
+        do_action(path, &st, ctx->root, ctx);
+        return 0;
     }
     return 0;
+}
+
+/* ---------- find expression parser ---------- */
+
+struct expr_parse_ctx {
+    int argc;
+    char **argv;
+    int pos;
+    struct grep_ctx *c;
+};
+
+/* Parse a primary: '(' expr ')' | test | action */
+static struct expr *parse_primary(struct expr_parse_ctx *pc);
+
+/* Parse NOT: ('!' | '-not') not_expr | primary */
+static struct expr *parse_not(struct expr_parse_ctx *pc)
+{
+    struct expr_parse_ctx *p = pc;
+    if (p->pos < p->argc) {
+        const char *a = p->argv[p->pos];
+        if (strcmp(a, "!") == 0 || strcmp(a, "-not") == 0) {
+            p->pos++;
+            struct expr *child = parse_not(pc);
+            if (!child) {
+                /* ! or -not with nothing after: treat as negation of next primary */
+                child = parse_primary(pc);
+            }
+            return expr_not(child);
+        }
+    }
+    return parse_primary(pc);
+}
+
+/* Parse AND: implicit AND between adjacent primary expressions */
+static struct expr *parse_and(struct expr_parse_ctx *pc)
+{
+    struct expr_parse_ctx *p = pc;
+    struct expr *left = parse_not(pc);
+    if (!left)
+        return NULL;
+    while (p->pos < p->argc) {
+        const char *a = p->argv[p->pos];
+        /* Stop at OR, closing paren, or non-option */
+        if (strcmp(a, ")") == 0 || strcmp(a, "-o") == 0 || strcmp(a, "-or") == 0)
+            break;
+        if (a[0] != '-' || a[1] == '\0')
+            break;
+        /* Check if this is a known predicate/action start */
+        int is_pred = 0;
+        if (strncmp(a, "-maxdepth", 9) == 0) is_pred = 1;
+        else if (strncmp(a, "-perm", 5) == 0) is_pred = 1;
+        else if (strcmp(a, "-print") == 0) is_pred = 1;
+        else if (strcmp(a, "-print0") == 0) is_pred = 1;
+        else if (strcmp(a, "-prune") == 0) is_pred = 1;
+        else if (strncmp(a, "-type", 5) == 0) is_pred = 1;
+        else if (strncmp(a, "-xtype", 6) == 0) is_pred = 1;
+        else if (strncmp(a, "-path", 5) == 0) is_pred = 1;
+        else if (strncmp(a, "-wholename", 10) == 0) is_pred = 1;
+        else if (strncmp(a, "-uid", 4) == 0) is_pred = 1;
+        else if (strcmp(a, "-not") == 0 || strcmp(a, "!") == 0) is_pred = 1;
+        else if (strcmp(a, "(") == 0) is_pred = 1;
+        else if (strncmp(a, "-empty", 6) == 0) is_pred = 1;
+        else if (strcmp(a, "-delete") == 0) is_pred = 1;
+        else if (strcmp(a, "-depth") == 0) is_pred = 1;
+        else if (strcmp(a, "-xdev") == 0) is_pred = 1;
+        else if (strncmp(a, "-printf", 7) == 0) is_pred = 1;
+        else if (a[1] == '-') {
+            if (strncmp(a, "--maxdepth", 10) == 0) is_pred = 1;
+            else if (strncmp(a, "--perm", 5) == 0) is_pred = 1;
+            else if (strcmp(a, "--print") == 0) is_pred = 1;
+            else if (strcmp(a, "--print0") == 0) is_pred = 1;
+            else if (strcmp(a, "--prune") == 0) is_pred = 1;
+            else if (strncmp(a, "--type", 6) == 0) is_pred = 1;
+            else if (strncmp(a, "--xtype", 7) == 0) is_pred = 1;
+            else if (strncmp(a, "--path", 6) == 0) is_pred = 1;
+            else if (strncmp(a, "--wholename", 11) == 0) is_pred = 1;
+            else if (strncmp(a, "--uid", 5) == 0) is_pred = 1;
+            else if (strcmp(a, "--not") == 0) is_pred = 1;
+            else if (strncmp(a, "--empty", 7) == 0) is_pred = 1;
+            else if (strcmp(a, "--delete") == 0) is_pred = 1;
+            else if (strcmp(a, "--depth") == 0) is_pred = 1;
+            else if (strcmp(a, "--xdev") == 0) is_pred = 1;
+            else if (strncmp(a, "--printf", 8) == 0) is_pred = 1;
+        }
+        if (!is_pred)
+            break;
+        struct expr *right = parse_not(pc);
+        if (!right)
+            break;
+        left = expr_and(left, right);
+        if (!left)
+            return NULL;
+    }
+    return left;
+}
+
+/* Parse OR: and_expr (('-o' | '-or') and_expr)* */
+static struct expr *parse_or(struct expr_parse_ctx *pc)
+{
+    struct expr_parse_ctx *p = pc;
+    struct expr *left = parse_and(pc);
+    if (!left)
+        return NULL;
+    while (p->pos < p->argc) {
+        const char *a = p->argv[p->pos];
+        if (strcmp(a, "-o") != 0 && strcmp(a, "-or") != 0)
+            break;
+        p->pos++;
+        struct expr *right = parse_and(pc);
+        if (!right)
+            break;
+        left = expr_or(left, right);
+        if (!left)
+            return NULL;
+    }
+    return left;
+}
+
+static struct expr *parse_primary(struct expr_parse_ctx *pc)
+{
+    struct expr_parse_ctx *p = pc;
+    if (p->pos >= p->argc)
+        return NULL;
+    const char *a = p->argv[p->pos];
+    if (strcmp(a, "(") == 0) {
+        p->pos++;
+        struct expr *inner = parse_or(pc);
+        if (!inner)
+            return NULL;
+        if (p->pos < p->argc && strcmp(p->argv[p->pos], ")") == 0)
+            p->pos++;
+        return inner;
+    }
+    /* Global options (not part of expression tree) */
+    if (strcmp(a, "-depth") == 0 || strcmp(a, "--depth") == 0) {
+        p->c->depth_first = 1;
+        p->pos++;
+        return parse_primary(pc);
+    }
+    if (strcmp(a, "-xdev") == 0 || strcmp(a, "--xdev") == 0) {
+        p->c->xdev = 1;
+        p->pos++;
+        return parse_primary(pc);
+    }
+    /* Tests */
+    if (strncmp(a, "-maxdepth", 9) == 0 || strncmp(a, "--maxdepth", 10) == 0) {
+        long long v;
+        const char *val = a + 9;
+        if (strncmp(a, "--maxdepth", 10) == 0)
+            val = a + 10;
+        if (*val == '\0') {
+            if (p->pos + 1 >= p->argc) {
+                fprintf(stderr, "%s: option requires an argument -- 'maxdepth'\n", p->c->prog);
+                return NULL;
+            }
+            val = p->argv[++p->pos];
+        } else if (*val == '=') {
+            val++;
+        }
+        if (sb_parse_ll(val, &v) != 0 || v < 0) {
+            fprintf(stderr, "%s: invalid maxdepth '%s'\n", p->c->prog, val);
+            return NULL;
+        }
+        struct expr *e = expr_new(EXPR_TEST_MAXDEPTH);
+        if (!e)
+            return NULL;
+        e->maxdepth = (int)v;
+        p->c->maxdepth = (int)v;
+        p->pos++;
+        return e;
+    }
+    if (strncmp(a, "-perm", 5) == 0 || strncmp(a, "--perm", 6) == 0) {
+        const char *ms = NULL;
+        int perm_any = 0;
+        int is_long = strncmp(a, "--perm", 6) == 0;
+        int prefix_len = is_long ? 6 : 5;
+        ms = a + prefix_len;
+        if (strchr(a, '=')) {
+            ms = strchr(a, '=') + 1;
+            if (*ms == '-' || *ms == '/' || *ms == '+') {
+                perm_any = (*ms == '-') ? 2 : 1;
+                ms++;
+            }
+        } else {
+            if (*ms == '-' || *ms == '/' || *ms == '+') {
+                perm_any = (*ms == '-') ? 2 : 1;
+                ms++;
+            }
+            if (*ms == '\0') {
+                if (p->pos + 1 >= p->argc) {
+                    fprintf(stderr, "%s: option requires an argument -- 'perm'\n", p->c->prog);
+                    return NULL;
+                }
+                ms = p->argv[++p->pos];
+                if (*ms == '-' || *ms == '/' || *ms == '+') {
+                    perm_any = (*ms == '-') ? 2 : 1;
+                    ms++;
+                }
+            }
+        }
+        mode_t pm;
+        if (parse_octal_mode(ms, &pm) != 0) {
+            fprintf(stderr, "%s: invalid perm mode '%s'\n", p->c->prog, ms);
+            return NULL;
+        }
+        struct expr *e = expr_new(EXPR_TEST_PERM);
+        if (!e)
+            return NULL;
+        e->perm_mode = pm;
+        e->perm_any = perm_any;
+        p->pos++;
+        return e;
+    }
+    if (strcmp(a, "-print") == 0 || strcmp(a, "--print") == 0) {
+        p->c->do_print = 1;
+        p->c->print0 = 0;
+        p->c->has_action = 1;
+        p->pos++;
+        return expr_new(EXPR_ACTION_PRINT);
+    }
+    if (strcmp(a, "-print0") == 0 || strcmp(a, "--print0") == 0) {
+        p->c->do_print = 1;
+        p->c->print0 = 1;
+        p->c->has_action = 1;
+        p->pos++;
+        return expr_new(EXPR_ACTION_PRINT0);
+    }
+    if (strcmp(a, "-prune") == 0 || strcmp(a, "--prune") == 0) {
+        p->c->prune = 1;
+        p->pos++;
+        return expr_new(EXPR_ACTION_PRUNE);
+    }
+    if (strncmp(a, "-type", 5) == 0 || strncmp(a, "--type", 6) == 0) {
+        const char *t = NULL;
+        int is_long = strncmp(a, "--type", 6) == 0;
+        int prefix_len = is_long ? 6 : 5;
+        t = a + prefix_len;
+        if (strchr(a, '=')) {
+            t = strchr(a, '=') + 1;
+        } else if (*t == '\0') {
+            if (p->pos + 1 >= p->argc) {
+                fprintf(stderr, "%s: option requires an argument -- 'type'\n", p->c->prog);
+                return NULL;
+            }
+            t = p->argv[++p->pos];
+        }
+        if (strcmp(t, "f") == 0) {
+            p->c->type_want_reg = 1;
+        } else if (strcmp(t, "d") == 0) {
+            p->c->type_want_dir = 1;
+        } else if (strcmp(t, "l") == 0) {
+            p->c->type_want_link = 1;
+        } else {
+            fprintf(stderr, "%s: invalid type '%s'\n", p->c->prog, t);
+            return NULL;
+        }
+        p->c->have_type = 1;
+        p->c->type_negated = p->c->negate_next;
+        p->c->negate_next = 0;
+        struct expr *e = expr_new(EXPR_TEST_TYPE);
+        if (!e)
+            return NULL;
+        e->type_char = t[0];
+        p->pos++;
+        return e;
+    }
+    if (strncmp(a, "-path", 5) == 0 || strncmp(a, "--path", 6) == 0 ||
+        strncmp(a, "-wholename", 10) == 0 || strncmp(a, "--wholename", 11) == 0) {
+        const char *pat = NULL;
+        if (strchr(a, '=')) {
+            pat = strchr(a, '=') + 1;
+        } else if (a[5] == '\0' || (strncmp(a, "--path", 6) == 0 && a[6] == '\0') ||
+                   (strncmp(a, "-wholename", 10) == 0 && a[10] == '\0') ||
+                   (strncmp(a, "--wholename", 11) == 0 && a[11] == '\0')) {
+            if (p->pos + 1 >= p->argc) {
+                fprintf(stderr, "%s: option requires an argument -- 'path'\n", p->c->prog);
+                return NULL;
+            }
+            pat = p->argv[++p->pos];
+        } else {
+            pat = a + 5;
+            if (strncmp(a, "--path", 6) == 0)
+                pat = a + 6;
+            else if (strncmp(a, "-wholename", 10) == 0)
+                pat = a + 10;
+            else if (strncmp(a, "--wholename", 11) == 0)
+                pat = a + 11;
+        }
+        if (!pat || *pat == '\0') {
+            fprintf(stderr, "%s: option requires an argument -- 'path'\n", p->c->prog);
+            return NULL;
+        }
+        struct expr *e = expr_new(EXPR_TEST_PATH);
+        if (!e)
+            return NULL;
+        e->path_pattern = pat;
+        p->pos++;
+        return e;
+    }
+    if (strncmp(a, "-uid", 4) == 0 || strncmp(a, "--uid", 5) == 0) {
+        const char *num = NULL;
+        if (strchr(a, '=')) {
+            num = strchr(a, '=') + 1;
+        } else if (*(a + 4) == '\0' || (strncmp(a, "--uid", 5) == 0 && a[5] == '\0')) {
+            if (p->pos + 1 >= p->argc) {
+                fprintf(stderr, "%s: option requires an argument -- 'uid'\n", p->c->prog);
+                return NULL;
+            }
+            num = p->argv[++p->pos];
+        } else {
+            num = a + 4;
+            if (strncmp(a, "--uid", 5) == 0)
+                num = a + 5;
+        }
+        if (!num || *num == '\0') {
+            fprintf(stderr, "%s: option requires an argument -- 'uid'\n", p->c->prog);
+            return NULL;
+        }
+        char *endp = NULL;
+        unsigned long uid_val = strtoul(num, &endp, 10);
+        if (endp == num || *endp != '\0') {
+            fprintf(stderr, "%s: invalid uid '%s'\n", p->c->prog, num);
+            return NULL;
+        }
+        struct expr *e = expr_new(EXPR_TEST_UID);
+        if (!e)
+            return NULL;
+        e->uid = (uid_t)uid_val;
+        p->c->uid = (uid_t)uid_val;
+        p->c->have_uid = 1;
+        p->pos++;
+        return e;
+    }
+    if (strncmp(a, "-xtype", 6) == 0 || strncmp(a, "--xtype", 7) == 0) {
+        const char *t = NULL;
+        int is_long = strncmp(a, "--xtype", 7) == 0;
+        int prefix_len = is_long ? 7 : 6;
+        t = a + prefix_len;
+        if (strchr(a, '=')) {
+            t = strchr(a, '=') + 1;
+        } else if (*t == '\0') {
+            if (p->pos + 1 >= p->argc) {
+                fprintf(stderr, "%s: option requires an argument -- 'xtype'\n", p->c->prog);
+                return NULL;
+            }
+            t = p->argv[++p->pos];
+        }
+        if (strcmp(t, "f") == 0) {
+            p->c->type_want_reg = 1;
+        } else if (strcmp(t, "d") == 0) {
+            p->c->type_want_dir = 1;
+        } else if (strcmp(t, "l") == 0) {
+            p->c->type_want_link = 1;
+        } else {
+            fprintf(stderr, "%s: invalid xtype '%s'\n", p->c->prog, t);
+            return NULL;
+        }
+        p->c->have_type = 1;
+        p->c->type_negated = p->c->negate_next;
+        p->c->negate_next = 0;
+        struct expr *e = expr_new(EXPR_TEST_XTYPE);
+        if (!e)
+            return NULL;
+        e->xtype_char = t[0];
+        p->pos++;
+        return e;
+    }
+    if (strcmp(a, "-not") == 0 || strcmp(a, "!") == 0 || strcmp(a, "--not") == 0) {
+        p->c->negate_next = 1;
+        p->pos++;
+        return parse_primary(pc);
+    }
+    if (strcmp(a, "-empty") == 0 || strcmp(a, "--empty") == 0) {
+        p->pos++;
+        return expr_new(EXPR_TEST_EMPTY);
+    }
+    if (strcmp(a, "-delete") == 0 || strcmp(a, "--delete") == 0) {
+        p->c->depth_first = 1;  /* -delete implies -depth */
+        p->c->do_print = 1;
+        p->c->has_action = 1;
+        p->pos++;
+        return expr_new(EXPR_ACTION_DELETE);
+    }
+    if (strncmp(a, "-printf", 7) == 0 || strncmp(a, "--printf", 8) == 0) {
+        const char *fmt = NULL;
+        int is_long = strncmp(a, "--printf", 8) == 0;
+        int prefix_len = is_long ? 8 : 7;
+        fmt = a + prefix_len;
+        if (strchr(a, '=')) {
+            fmt = strchr(a, '=') + 1;
+        } else if (*fmt == '\0') {
+            if (p->pos + 1 >= p->argc) {
+                fprintf(stderr, "%s: option requires an argument -- 'printf'\n", p->c->prog);
+                return NULL;
+            }
+            fmt = p->argv[++p->pos];
+        }
+        p->c->do_print = 1;
+        p->c->has_action = 1;
+        char *fmt_copy = strdup(fmt);
+        if (!fmt_copy)
+            return NULL;
+        struct expr *e = expr_new(EXPR_ACTION_PRINTF);
+        if (!e) {
+            free(fmt_copy);
+            return NULL;
+        }
+        e->printf_fmt = fmt_copy;
+        p->pos++;
+        return e;
+    }
+    /* Not a find predicate/action */
+    return NULL;
+}
+
+/* Helper: coleta argumentos do find, construindo uma árvore de expressão.
+   Retorna o número de argumentos não-opção (caminhos/pattern) encontrados,
+   preenchendo paths[] com seus índices em argv. */
+static int collect_find_args(int argc, char **argv, struct grep_ctx *c,
+                             int *extended, int *paths, int max_paths)
+{
+    int npaths = 0;
+    int seen_dashdash = 0;
+    int i;
+    struct expr *expr_root = NULL;
+
+    for (i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (seen_dashdash) {
+            if (npaths < max_paths)
+                paths[npaths++] = i;
+            continue;
+        }
+        if (strcmp(a, "--") == 0) {
+            seen_dashdash = 1;
+            continue;
+        }
+        if (strcmp(a, "--help") == 0) {
+            printf("Usage: %s [options] [pattern] [file...]\nOptions: -i -v -c -l -n -H -h -E -F -r -R --maxdepth N --perm MODE [-print] [-print0] [-prune] [-type f|d|l] [-xtype f|d|l] [-path PATTERN] [-wholename PATTERN] [-uid N] [-empty] [-depth] [-xdev] [-delete] [-printf FORMAT] [!|-not] [-o|-or] \\( ... \\)\n", c->prog);
+            return -1;  /* special: help printed, caller should return 0 */
+        }
+        /* Negation prefix: '!' or '-not' negates the next predicate. */
+        if (strcmp(a, "!") == 0 || strcmp(a, "-not") == 0 || strcmp(a, "--not") == 0) {
+            c->negate_next = 1;
+            continue;
+        }
+        /* Grouping: '(' starts a sub-expression */
+        if (strcmp(a, "(") == 0) {
+            struct expr_parse_ctx pc;
+            pc.argc = argc;
+            pc.argv = argv;
+            pc.pos = i;
+            pc.c = c;
+            struct expr *e = parse_or(&pc);
+            if (e) {
+                i = pc.pos - 1;
+                if (expr_root)
+                    expr_root = expr_and(expr_root, e);
+                else
+                    expr_root = e;
+                continue;
+            }
+        }
+        /* Closing paren ')' is consumed by parse_primary; if we reach it here,
+           it is unmatched. Treat as an error. */
+        if (strcmp(a, ")") == 0) {
+            fprintf(stderr, "%s: syntax error near '%s'\n", c->prog, a);
+            return -2;
+        }
+        if (a[0] == '-' && a[1] != '\0') {
+            /* Try to parse as a find predicate/action. */
+            struct expr_parse_ctx pc;
+            pc.argc = argc;
+            pc.argv = argv;
+            pc.pos = i;
+            pc.c = c;
+            struct expr *e = parse_or(&pc);
+            if (e) {
+                i = pc.pos - 1;  /* for loop will increment */
+                if (expr_root)
+                    expr_root = expr_and(expr_root, e);
+                else
+                    expr_root = e;
+                continue;
+            }
+            /* parse_or returned NULL: either not a predicate, or a known
+               predicate with invalid argument. Treat known predicates as errors. */
+            if (strncmp(a, "-path", 5) == 0 || strncmp(a, "--path", 6) == 0 ||
+                strncmp(a, "-wholename", 10) == 0 || strncmp(a, "--wholename", 11) == 0 ||
+                strncmp(a, "-uid", 4) == 0 || strncmp(a, "--uid", 5) == 0 ||
+                strncmp(a, "-xtype", 6) == 0 || strncmp(a, "--xtype", 7) == 0 ||
+                strncmp(a, "-type", 5) == 0 || strncmp(a, "--type", 6) == 0 ||
+                strncmp(a, "-perm", 5) == 0 || strncmp(a, "--perm", 6) == 0 ||
+                strncmp(a, "-maxdepth", 9) == 0 || strncmp(a, "--maxdepth", 10) == 0 ||
+                strncmp(a, "-printf", 7) == 0 || strncmp(a, "--printf", 8) == 0) {
+                fprintf(stderr, "%s: invalid argument for predicate '%s'\n", c->prog, a);
+                return -2;
+            }
+            /* Not a find predicate. Check for grep options. */
+            if (a[1] == '-') {
+                if (strncmp(a, "--ignore-case", 13) == 0)
+                    c->ignore_case = 1;
+                else if (strncmp(a, "--invert-match", 14) == 0)
+                    c->invert = 1;
+                else if (strncmp(a, "--line-number", 13) == 0)
+                    c->line_numbers = 1;
+                else if (strncmp(a, "--count", 7) == 0)
+                    c->count_only = 1;
+                else if (strncmp(a, "--files-with-matches", 20) == 0)
+                    c->files_with = 1;
+                else if (strncmp(a, "--quiet", 7) == 0 || strncmp(a, "--silent", 8) == 0)
+                    c->quiet = 1;
+                else if (strncmp(a, "--extended-regexp", 17) == 0)
+                    *extended = 1;
+                else if (strncmp(a, "--fixed-strings", 15) == 0)
+                    c->fixed = 1;
+                else if (strncmp(a, "--recursive", 11) == 0)
+                    c->recursive = 1;
+                else if (strncmp(a, "--no-filename", 13) == 0)
+                    c->no_filename_flag = 1;
+                else if (strncmp(a, "--with-filename", 15) == 0)
+                    c->show_name = 1;
+                else if (strncmp(a, "--color", 7) == 0)
+                    ;
+                else if (strncmp(a, "--regexp=", 9) == 0) {
+                    c->pattern = a + 9;
+                } else if (strncmp(a, "--exclude", 9) == 0 || strncmp(a, "--include", 9) == 0) {
+                    if (!strchr(a, '=') && i + 1 < argc)
+                        i++;
+                } else {
+                    fprintf(stderr, "%s: unrecognized option '%s'\n", c->prog, a);
+                    return -2;
+                }
+                continue;
+            }
+            /* Single-char options: -i -v -c -l -n -H -h -E -F -r -R -e -f ... */
+            for (int j = 1; a[j]; j++) {
+                char ch = a[j];
+                if (ch == 'e') {
+                    if (a[j + 1]) {
+                        c->pattern = a + j + 1;
+                        j = (int)strlen(a) - 1;
+                    } else if (i + 1 < argc) {
+                        c->pattern = argv[++i];
+                    } else {
+                        fprintf(stderr, "%s: option requires an argument -- 'e'\n", c->prog);
+                        return -2;
+                    }
+                    break;
+                } else if (ch == 'f') {
+                    if (!a[j + 1] && i + 1 < argc)
+                        i++;
+                    break;
+                } else {
+                    switch (ch) {
+                    case 'i': c->ignore_case = 1; break;
+                    case 'v': c->invert = 1; break;
+                    case 'n': c->line_numbers = 1; break;
+                    case 'c': c->count_only = 1; break;
+                    case 'l': c->files_with = 1; break;
+                    case 'q': c->quiet = 1; break;
+                    case 'E': *extended = 1; break;
+                    case 'F': c->fixed = 1; break;
+                    case 'G': *extended = 0; break;
+                    case 'r': case 'R': c->recursive = 1; break;
+                    case 'h': c->no_filename_flag = 1; break;
+                    case 'H': c->show_name = 1; break;
+                    case 's': case 'a': case 'u': case 'w': case 'x': case 'o': case 'b': break;
+                    case 'm': case 'A': case 'B': case 'C': case 'D': case 'd':
+                        if (!a[j + 1] && i + 1 < argc)
+                            i++;
+                        j = (int)strlen(a) - 1;
+                        break;
+                    default:
+                        fprintf(stderr, "%s: invalid option -- '%c'\n", c->prog, ch);
+                        return -2;
+                    }
+                }
+            }
+            continue;
+        }
+        /* Non-option argument: path or pattern. */
+        if (npaths < max_paths)
+            paths[npaths++] = i;
+    }
+    c->root = expr_root;
+    return npaths;
 }
 
 int cmd_find(int argc, char **argv)
 {
     struct grep_ctx c;
-    int i, first = 1;
     int extended = 0;
     const char *prog = argc > 0 ? argv[0] : "grep";
+    int *paths = NULL;
+    int npaths = 0;
+    int pattern_idx = -1;
+    int rc = 0;
+    dev_t root_dev = 0;
+
     memset(&c, 0, sizeof(c));
     c.prog = prog;
     c.maxdepth = -1;
-    for (i = 1; i < argc; i++) {
-        const char *a = argv[i];
-        int j;
-        if (a[0] != '-' || a[1] == '\0')
-            break;
-        if (strcmp(a, "--") == 0) {
-            first = i + 1;
-            break;
+    c.perm_any = 0;
+    c.do_print = 1;  /* default: print matching paths */
+    c.root = NULL;
+
+    paths = (int *)malloc((size_t)argc * sizeof(int));
+    if (!paths)
+        return 1;
+
+    npaths = collect_find_args(argc, argv, &c, &extended, paths, argc);
+    if (npaths < 0) {
+        free(paths);
+        expr_free(c.root);
+        if (npaths == -1)
+            return 0;  /* --help was printed */
+        return 2;
+    }
+
+    /* If no explicit action was given, add an implicit -print action
+       so that matching paths are listed by default (POSIX find behavior). */
+    if (!c.has_action) {
+        struct expr *print_action = expr_new(EXPR_ACTION_PRINT);
+        if (!print_action) {
+            free(paths);
+            expr_free(c.root);
+            return 1;
         }
-        if (strcmp(a, "--help") == 0) {
-            printf("Usage: %s [options] pattern [file...]\nOptions: -i -v -c -l -n -H -h -E -F -r -R --maxdepth N --perm MODE\n", prog);
-            return 0;
+        if (c.root)
+            c.root = expr_and(c.root, print_action);
+        else
+            c.root = print_action;
+        c.has_action = 1;
+    }
+
+    /* Determine pattern vs paths among the non-option arguments.
+       POSIX find style: when filters are present and the first non-option
+       is an existing path, treat all non-options as paths (list mode).
+       Otherwise, the first non-option is the pattern (grep mode). */
+    if (npaths == 0) {
+        int has_filter = c.root != NULL || c.recursive ||
+                         c.depth_first || c.xdev || c.has_action || c.maxdepth >= 0;
+        if (!has_filter && !c.pattern) {
+            fprintf(stderr, "Usage: %s [options] [pattern] [file...]\n", prog);
+            free(paths);
+            expr_free(c.root);
+            return 2;
         }
-        if (a[1] == '-') {
-            if (strncmp(a, "--ignore-case", 13) == 0)
-                c.ignore_case = 1;
-            else if (strncmp(a, "--invert-match", 14) == 0)
-                c.invert = 1;
-            else if (strncmp(a, "--line-number", 13) == 0)
-                c.line_numbers = 1;
-            else if (strncmp(a, "--count", 7) == 0)
-                c.count_only = 1;
-            else if (strncmp(a, "--files-with-matches", 20) == 0)
-                c.files_with = 1;
-            else if (strncmp(a, "--quiet", 7) == 0 || strncmp(a, "--silent", 8) == 0)
-                c.quiet = 1;
-            else if (strncmp(a, "--extended-regexp", 17) == 0)
-                extended = 1;
-            else if (strncmp(a, "--fixed-strings", 15) == 0)
-                c.fixed = 1;
-            else if (strncmp(a, "--recursive", 11) == 0)
-                c.recursive = 1;
-            else if (strncmp(a, "--maxdepth", 10) == 0) {
-                long long v;
-                if (strchr(a, '=')) {
-                    if (sb_parse_ll(strchr(a, '=') + 1, &v) != 0 || v < 0) {
-                        fprintf(stderr, "%s: invalid maxdepth '%s'\n", prog, a);
-                        return 2;
-                    }
-                } else if (i + 1 < argc) {
-                    if (sb_parse_ll(argv[i + 1], &v) != 0 || v < 0) {
-                        fprintf(stderr, "%s: invalid maxdepth '%s'\n", prog, argv[i + 1]);
-                        return 2;
-                    }
-                    i++;
-                } else {
-                    fprintf(stderr, "%s: option requires an argument -- 'maxdepth'\n", prog);
-                    return 2;
-                }
-                c.maxdepth = (int)v;
-                first = i + 1;
-                continue;
-            } else if (strncmp(a, "--perm", 5) == 0) {
-                mode_t pm;
-                const char *ms = NULL;
-                if (strchr(a, '='))
-                    ms = strchr(a, '=') + 1;
-                else if (i + 1 < argc)
-                    ms = argv[++i];
-                if (!ms || parse_octal_mode(ms, &pm) != 0) {
-                    fprintf(stderr, "%s: invalid perm mode '%s'\n", prog, ms ? ms : "");
-                    return 2;
-                }
-                c.perm_mode = pm;
-                c.have_perm = 1;
-                first = i + 1;
-                continue;
-            } else if (strncmp(a, "--no-filename", 13) == 0)
-                c.no_filename_flag = 1;
-            else if (strncmp(a, "--with-filename", 15) == 0)
-                c.show_name = 1;
-            else if (strncmp(a, "--color", 7) == 0)
-                ;
-            else if (strncmp(a, "--regexp=", 9) == 0) {
-                c.pattern = a + 9;
-                first = i + 1;
-                continue;
-            } else if (strncmp(a, "--exclude", 9) == 0 || strncmp(a, "--include", 9) == 0) {
-                if (!strchr(a, '=') && i + 1 < argc)
-                    i++;
-                first = i + 1;
-                continue;
+        c.list_mode = 1;
+        /* No paths: list mode with no file operand is an error unless reading stdin. */
+        free(paths);
+        expr_free(c.root);
+        if (c.list_mode) {
+            fprintf(stderr, "%s: no file operand with list mode\n", prog);
+            return 2;
+        }
+        int r = grep_stream(stdin, "-", &c);
+        if (c.have_regex)
+            regfree(&c.preg);
+        return r ? 1 : 0;
+    }
+
+    if (c.pattern) {
+        /* Pattern already given via -e/--regexp; remaining are paths. */
+        pattern_idx = -1;
+    } else {
+        /* Check if first non-option is an existing path.
+           When filters are present, always treat as path (list mode).
+           When no filters, still treat existing path as path (POSIX find style). */
+        int has_filter = c.root != NULL || c.recursive ||
+                         c.depth_first || c.xdev || c.has_action || c.maxdepth >= 0;
+        if (has_filter) {
+            struct stat st;
+            if (lstat(argv[paths[0]], &st) == 0) {
+                c.list_mode = 1;
+                root_dev = st.st_dev;
             } else {
-                fprintf(stderr, "%s: unrecognized option '%s'\n", prog, a);
+                c.pattern = argv[paths[0]];
+                pattern_idx = paths[0];
+            }
+        } else {
+            /* No filters: if first non-option is an existing path, use list mode;
+               otherwise treat it as a grep pattern. */
+            struct stat st;
+            if (lstat(argv[paths[0]], &st) == 0) {
+                c.list_mode = 1;
+                root_dev = st.st_dev;
+            } else {
+                c.pattern = argv[paths[0]];
+                pattern_idx = paths[0];
+            }
+        }
+    }
+
+    if (c.pattern) {
+        c.patlen = strlen(c.pattern);
+        if (!c.fixed) {
+            int flags = REG_NEWLINE;
+            int r;
+            if (extended)
+                flags |= REG_EXTENDED;
+            if (c.ignore_case)
+                flags |= REG_ICASE;
+            r = regcomp(&c.preg, c.pattern, flags);
+            if (r != 0) {
+                char ebuf[256];
+                regerror(r, &c.preg, ebuf, sizeof(ebuf));
+                fprintf(stderr, "%s: %s\n", prog, ebuf);
+                free(paths);
+                expr_free(c.root);
                 return 2;
             }
-            first = i + 1;
-            continue;
+            c.have_regex = 1;
         }
-        for (j = 1; a[j]; j++) {
-            char ch = a[j];
-            if (ch == 'e') {
-                if (a[j + 1]) {
-                    c.pattern = a + j + 1;
-                    j = (int)strlen(a) - 1;
-                } else if (i + 1 < argc) {
-                    c.pattern = argv[++i];
-                } else {
-                    fprintf(stderr, "%s: option requires an argument -- 'e'\n", prog);
-                    return 2;
-                }
-                break;
-            } else if (ch == 'f') {
-                if (!a[j + 1] && i + 1 < argc)
-                    i++;
-                break;
-            } else {
-                switch (ch) {
-                case 'i': c.ignore_case = 1; break;
-                case 'v': c.invert = 1; break;
-                case 'n': c.line_numbers = 1; break;
-                case 'c': c.count_only = 1; break;
-                case 'l': c.files_with = 1; break;
-                case 'q': c.quiet = 1; break;
-                case 'E': extended = 1; break;
-                case 'F': c.fixed = 1; break;
-                case 'G': extended = 0; break;
-                case 'r': case 'R': c.recursive = 1; break;
-                case 'h': c.no_filename_flag = 1; break;
-                case 'H': c.show_name = 1; break;
-                case 's': case 'a': case 'u': case 'w': case 'x': case 'o': case 'b': break;
-                case 'm': case 'A': case 'B': case 'C': case 'D': case 'd':
-                    if (!a[j + 1] && i + 1 < argc)
-                        i++;
-                    j = (int)strlen(a) - 1;
-                    break;
-                default:
-                    fprintf(stderr, "%s: invalid option -- '%c'\n", prog, ch);
-                    return 2;
-                }
-            }
-        }
-        first = i + 1;
-        if (c.pattern)
-            break;
     }
-    if (!c.pattern) {
-        if (first >= argc) {
-            fprintf(stderr, "Usage: %s [options] pattern [file...]\n", prog);
-            return 2;
-        }
-        c.pattern = argv[first++];
-    }
-    c.patlen = strlen(c.pattern);
-    if (!c.fixed) {
-        int flags = REG_NEWLINE;
-        int r;
-        if (extended)
-            flags |= REG_EXTENDED;
-        if (c.ignore_case)
-            flags |= REG_ICASE;
-        r = regcomp(&c.preg, c.pattern, flags);
-        if (r != 0) {
-            char ebuf[256];
-            regerror(r, &c.preg, ebuf, sizeof(ebuf));
-            fprintf(stderr, "%s: %s\n", prog, ebuf);
-            return 2;
-        }
-        c.have_regex = 1;
-    }
+
     {
-        int inputs = argc - first;
-        int rc = 0;
+        int inputs = npaths - (pattern_idx >= 0 ? 1 : 0);
         if (inputs > 1 || c.recursive)
             c.show_name = 1;
         if (c.recursive && inputs > 0) {
             int k;
-            for (k = first; k < argc; k++) {
-                if (grep_path_recursive(argv[k], &c, 0) != 0 && !c.had_error)
+            for (k = 0; k < npaths; k++) {
+                if (paths[k] == pattern_idx)
+                    continue;
+                struct stat st;
+                if (lstat(argv[paths[k]], &st) == 0)
+                    root_dev = st.st_dev;
+                if (grep_path_recursive(argv[paths[k]], &c, 0, root_dev) != 0 && !c.had_error)
                     rc = 1;
                 if (c.quiet && c.found)
                     break;
             }
         } else if (inputs == 0) {
+            if (c.list_mode) {
+                fprintf(stderr, "%s: no file operand with list mode\n", prog);
+                free(paths);
+                expr_free(c.root);
+                if (c.have_regex)
+                    regfree(&c.preg);
+                return 2;
+            }
             int r = grep_stream(stdin, "-", &c);
-            (void)r;
+            free(paths);
+            expr_free(c.root);
+            if (c.have_regex)
+                regfree(&c.preg);
+            return r ? 1 : 0;
         } else {
             int k;
-            /* Prefix is shown for more than one file; handled by show_name. */
-            for (k = first; k < argc; k++) {
+            for (k = 0; k < npaths; k++) {
                 FILE *fp;
                 struct stat st;
-                if (strcmp(argv[k], "-") == 0) {
+                if (paths[k] == pattern_idx)
+                    continue;
+                if (strcmp(argv[paths[k]], "-") == 0) {
                     fp = stdin;
                     grep_stream(fp, "-", &c);
                     continue;
                 }
-                if (stat(argv[k], &st) == 0 && S_ISDIR(st.st_mode)) {
+                if (lstat(argv[paths[k]], &st) == 0 && S_ISDIR(st.st_mode)) {
                     if (c.recursive) {
-                        grep_path_recursive(argv[k], &c, 0);
+                        root_dev = st.st_dev;
+                        grep_path_recursive(argv[paths[k]], &c, 0, root_dev);
+                    } else if (c.list_mode) {
+                        if (eval_expr(argv[paths[k]], c.root, &c))
+                            do_action(argv[paths[k]], &st, c.root, &c);
                     } else {
-                        fprintf(stderr, "%s: %s: Is a directory\n", prog, argv[k]);
+                        fprintf(stderr, "%s: %s: Is a directory\n", prog, argv[paths[k]]);
                         c.had_error = 1;
                     }
                     continue;
                 }
-                fp = fopen(argv[k], "rb");
+                if (c.list_mode) {
+                    if (eval_expr(argv[paths[k]], c.root, &c))
+                        do_action(argv[paths[k]], &st, c.root, &c);
+                    continue;
+                }
+                if (c.root && !eval_expr(argv[paths[k]], c.root, &c))
+                    continue;
+                fp = fopen(argv[paths[k]], "rb");
                 if (!fp) {
-                    fprintf(stderr, "%s: %s: %s\n", prog, argv[k], strerror(errno));
+                    fprintf(stderr, "%s: %s: %s\n", prog, argv[paths[k]], strerror(errno));
                     c.had_error = 1;
                     continue;
                 }
-                grep_stream(fp, argv[k], &c);
+                grep_stream(fp, argv[paths[k]], &c);
                 fclose(fp);
                 if (c.quiet && c.found)
                     break;
@@ -1162,8 +2125,12 @@ int cmd_find(int argc, char **argv)
         }
         if (c.have_regex)
             regfree(&c.preg);
+        free(paths);
+        expr_free(c.root);
         if (c.had_error)
             return 2;
+        if (c.list_mode)
+            return 0;  /* list mode: success even with zero matches */
         if (rc != 0 && !c.found)
             return 2;
         return c.found ? 0 : 1;
